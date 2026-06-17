@@ -137,7 +137,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: "jetblue_select_seat",
-      description: "Select a specific seat on a flight.",
+      description:
+        "Select a specific seat on a flight. Premium seats may incur a charge. Set confirm to false (default) for a preview, or true to actually select.",
       inputSchema: {
         type: "object",
         properties: {
@@ -148,6 +149,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           seat: {
             type: "string",
             description: "Seat number to select (e.g., '12A', '15C', '3F')",
+          },
+          confirm: {
+            type: "boolean",
+            description:
+              "If false (default), returns a preview and does NOT select the seat. If true, selects/confirms the seat (premium seats may be charged).",
+            default: false,
           },
         },
         required: ["flight_id", "seat"],
@@ -207,13 +214,19 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "jetblue_cancel_booking",
       description:
-        "Cancel a flight booking using the confirmation code. This action may be irreversible.",
+        "Cancel a flight booking using the confirmation code. This action is irreversible. Set confirm to false (default) for a preview, or true to actually cancel.",
       inputSchema: {
         type: "object",
         properties: {
           confirmation_code: {
             type: "string",
             description: "JetBlue booking confirmation code to cancel",
+          },
+          confirm: {
+            type: "boolean",
+            description:
+              "If false (default), returns a preview and does NOT cancel. If true, cancels the booking (irreversible).",
+            default: false,
           },
         },
         required: ["confirmation_code"],
@@ -436,8 +449,31 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const schema = z.object({
           flight_id: z.string().min(1),
           seat: z.string().min(1),
+          confirm: z.boolean().default(false),
         });
-        const { flight_id, seat } = schema.parse(args);
+        const { flight_id, seat, confirm } = schema.parse(args);
+
+        if (!confirm) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    preview: true,
+                    executed: false,
+                    action: "select_seat",
+                    flight_id,
+                    seat,
+                    message: `PREVIEW ONLY — no seat selected. This will select seat ${seat} on flight ${flight_id} (premium seats may be charged). Re-call jetblue_select_seat with confirm:true to execute.`,
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+          };
+        }
 
         const { page } = await getSession();
 
@@ -613,8 +649,32 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "jetblue_cancel_booking": {
-        const schema = z.object({ confirmation_code: z.string().min(1) });
-        const { confirmation_code } = schema.parse(args);
+        const schema = z.object({
+          confirmation_code: z.string().min(1),
+          confirm: z.boolean().default(false),
+        });
+        const { confirmation_code, confirm } = schema.parse(args);
+
+        if (!confirm) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    preview: true,
+                    executed: false,
+                    action: "cancel_booking",
+                    confirmation_code,
+                    message: `PREVIEW ONLY — booking not cancelled. This will CANCEL booking ${confirmation_code} (irreversible). Re-call jetblue_cancel_booking with confirm:true to execute.`,
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+          };
+        }
 
         const { page } = await getSession();
         await page.goto(
@@ -644,12 +704,39 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               // no second confirmation
             }
 
-            cancelResult = {
-              success: true,
-              confirmation_code,
-              message: "Cancellation initiated.",
-              currentUrl: page.url(),
-            };
+            // VERIFY: read a real cancellation confirmation signal from the page.
+            const verify = await page.evaluate(() => {
+              const body = (document.body.innerText || "").toLowerCase();
+              const confirmEl = document.querySelector(
+                '[data-testid*="cancellation-confirmed"], [class*="cancellationConfirmed"], [class*="cancel-success"], [class*="confirmation"]'
+              );
+              const errorEl = document.querySelector(
+                '[role="alert"], [class*="error"], [class*="Error"]'
+              );
+              const confirmed =
+                !!confirmEl ||
+                /cancellation (confirmed|complete)|booking (has been |was )?cancell?ed|your (flight|trip) (has been|is) cancell?ed/.test(
+                  body
+                );
+              return {
+                confirmed,
+                errorText: errorEl ? (errorEl.textContent || "").trim() : "",
+              };
+            });
+
+            cancelResult = verify.confirmed
+              ? {
+                  success: true,
+                  confirmation_code,
+                  message: "Cancellation confirmed on page.",
+                  currentUrl: page.url(),
+                }
+              : {
+                  success: false,
+                  confirmation_code,
+                  message: `Could not confirm booking ${confirmation_code} was cancelled.${verify.errorText ? " Page reported: " + verify.errorText + "." : ""} Verify in your JetBlue account before retrying.`,
+                  currentUrl: page.url(),
+                };
           } else {
             cancelResult = {
               success: false,
